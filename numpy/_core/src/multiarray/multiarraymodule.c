@@ -1132,26 +1132,45 @@ fail:
     return NULL;
 }
 
+/* Forward declaration -- definition is below _pyarray_correlate */
+static int _pyarray_revert(PyArrayObject *ret);
 
 /*
- * Implementation which is common between PyArray_Correlate
- * and PyArray_Correlate2.
+ * Core correlation computation - common between PyArray_Correlate,
+ * PyArray_Correlate2, and array_correlatelags.
  *
- * inverted is set to 1 if computed correlate(ap2, ap1), 0 otherwise
+ * Handles all input forms internally:
+ *   - Swaps arrays if n1 < n2 (and negates lags)
+ *   - Normalizes negative lagstep to positive with reversed range
+ *   - Reverses output if internal swaps changed the lag orientation
+ *
+ * Callers may pass any valid combination of (ap1, ap2, minlag, maxlag, lagstep)
+ * and receive a result aligned with their original array/lag order.
+ *
+ * To derive (minlag, maxlag, lagstep) from a named mode ('valid', 'same',
+ * or 'full'), call _lags_from_mode(mode, n1, n2, &minlag, &maxlag, &lagstep)
+ * before calling this function.
  */
 static PyArrayObject*
 _pyarray_correlate(PyArrayObject *ap1, PyArrayObject *ap2, PyArray_Descr *typec,
-                   int mode, int *inverted)
+                   npy_intp minlag, npy_intp maxlag, npy_intp lagstep)
 {
-    PyArrayObject *ret;
+    PyArrayObject *ret, *swap;
     npy_intp length;
-    npy_intp i, n1, n2, n, n_left, n_right;
+    npy_intp i, i1, n1, n2, n, n11;
+    npy_intp lag, tmplag, maxleft, maxright, phase2_end;
     npy_intp is1, is2, os;
     char *ip1, *ip2, *op;
     PyArray_DotFunc *dot;
+    int inverted;
 
     NPY_BEGIN_THREADS_DEF;
 
+    if (lagstep == 0) {
+        lagstep = 1;
+    }
+
+    /* size of x (n1) and y (n2) */
     n1 = PyArray_DIMS(ap1)[0];
     n2 = PyArray_DIMS(ap2)[0];
     if (n1 == 0) {
@@ -1162,47 +1181,54 @@ _pyarray_correlate(PyArrayObject *ap1, PyArrayObject *ap2, PyArray_Descr *typec,
         PyErr_SetString(PyExc_ValueError, "second array argument cannot be empty");
         return NULL;
     }
+
+    /* Ensure n1 >= n2 by swapping. Swapping negates the lag orientation. */
     if (n1 < n2) {
-        ret = ap1;
+        swap = ap1;
         ap1 = ap2;
-        ap2 = ret;
-        ret = NULL;
+        ap2 = swap;
         i = n1;
         n1 = n2;
         n2 = i;
-        *inverted = 1;
-    } else {
-        *inverted = 0;
+        minlag = -minlag;
+        maxlag = -maxlag;
+        lagstep = -lagstep;
     }
 
-    length = n1;
-    n = n2;
-    switch(mode) {
-    case 0:
-        length = length - n + 1;
-        n_left = n_right = 0;
-        break;
-    case 1:
-        n_left = (npy_intp)(n/2);
-        n_right = n - n_left - 1;
-        break;
-    case 2:
-        n_right = n - 1;
-        n_left = n - 1;
-        length = length + n - 1;
-        break;
-    default:
-        PyErr_SetString(PyExc_ValueError, "mode must be 0, 1, or 2");
-        return NULL;
+    /* Normalize negative lagstep: reverse the range to use positive step.
+     * The output will need to be reversed before returning. */
+    if (lagstep < 0) {
+        inverted = 1;
+        i = minlag;
+        i1 = (npy_intp)(npy_ceil((maxlag - minlag)/(float)lagstep))*lagstep;
+        minlag = i1 + minlag - lagstep;
+        maxlag = i - lagstep;
+        lagstep = -lagstep;
+    }
+    else {
+        inverted = 0;
+    }
+
+    if (maxlag <= minlag) {
+        length = 0;
+    }
+    else {
+        length = (maxlag - minlag + lagstep - 1)/lagstep;
     }
 
     /*
      * Need to choose an output array that can hold a sum
      * -- use priority to determine which subtype.
+     * ret is the array that will be returned as the answer
      */
     ret = new_array_for_sum(ap1, ap2, NULL, 1, &length, typec, NULL);
     if (ret == NULL) {
         return NULL;
+    }
+    /* Zero-initialize so out-of-bounds lags are correctly zero.
+     * Skip for object arrays where zeroing would create NULL pointers. */
+    if (!PyDataType_FLAGCHK(PyArray_DESCR(ret), NPY_NEEDS_PYAPI)) {
+        memset(PyArray_DATA(ret), 0, PyArray_NBYTES(ret));
     }
     dot = PyDataType_GetArrFuncs(PyArray_DESCR(ret))->dotfunc;
     if (dot == NULL) {
@@ -1213,40 +1239,69 @@ _pyarray_correlate(PyArrayObject *ap1, PyArrayObject *ap2, PyArray_Descr *typec,
 
     int needs_pyapi = PyDataType_FLAGCHK(PyArray_DESCR(ret), NPY_NEEDS_PYAPI);
     NPY_BEGIN_THREADS_DESCR(PyArray_DESCR(ret));
+    /* p is pointer to array start and s is stride */
+    /* i1 is x, i2, is y, o is answer */
+    ip1 = PyArray_DATA(ap1);
     is1 = PyArray_STRIDES(ap1)[0];
+    ip2 = PyArray_DATA(ap2);
     is2 = PyArray_STRIDES(ap2)[0];
     op = PyArray_DATA(ret);
     os = PyArray_ITEMSIZE(ret);
-    ip1 = PyArray_DATA(ap1);
-    ip2 = PyArray_BYTES(ap2) + n_left*is2;
-    n = n - n_left;
-    for (i = 0; i < n_left; i++) {
-        dot(ip1, is1, ip2, is2, op, n, ret);
+
+    lag = minlag;
+    if (lag < -n2+1) {
+        /* if minlag is before any overlap between the vectors,
+         * then skip to first relevant lag
+         */
+        op += os*((-n2+1) - lag);
+        lag = -n2+1;
+    }
+
+    /* Phase 1: lags where y is left of x, i.e. lag in [-(n2-1), 0).
+     * Overlap length is n2 + lag. */
+    maxleft = (0 < maxlag ? 0 : maxlag);
+    tmplag = lag;
+    for (lag = tmplag; lag < maxleft; lag+=lagstep) {
+        n = n2 + lag;
+        dot(ip1, is1, ip2 - lag*is2, is2, op, n, ret);
         if (needs_pyapi && PyErr_Occurred()) {
             goto done;
         }
-        n++;
-        ip2 -= is2;
+        /* iterate over answer vector */
         op += os;
     }
-    if (small_correlate(ip1, is1, n1 - n2 + 1, PyArray_TYPE(ap1),
-                        ip2, is2, n, PyArray_TYPE(ap2),
-                        op, os)) {
-        ip1 += is1 * (n1 - n2 + 1);
-        op += os * (n1 - n2 + 1);
+
+    /* Phase 2: lags where y entirely overlaps with x, i.e. lag in [0, n1-n2].
+     * Upper bound is the smaller of maxlag and the full-overlap boundary. */
+    n11 = n1;
+    phase2_end = maxlag < (n11 - n2 + 1) ? maxlag : (n11 - n2 + 1);
+    if (lagstep == 1 && lag < phase2_end &&
+            small_correlate(ip1 + lag*is1, is1,
+                            phase2_end - lag, PyArray_TYPE(ap1),
+                            ip2, is2, n2, PyArray_TYPE(ap2),
+                            op, os)) {
+        op += os * (phase2_end - lag);
+        lag = phase2_end;
     }
-    else {
-        for (i = 0; i < (n1 - n2 + 1) && (!needs_pyapi || !PyErr_Occurred());
-             i++) {
-            dot(ip1, is1, ip2, is2, op, n, ret);
-            ip1 += is1;
+    else if (lag < phase2_end) {
+        tmplag = lag;
+        for (lag = tmplag;
+                lag < phase2_end && (!needs_pyapi || !PyErr_Occurred());
+                lag += lagstep) {
+            dot(ip1 + lag*is1, is1, ip2, is2, op, n2, ret);
             op += os;
         }
     }
-    for (i = 0; i < n_right && (!needs_pyapi || !PyErr_Occurred()); i++) {
-        n--;
-        dot(ip1, is1, ip2, is2, op, n, ret);
-        ip1 += is1;
+
+    /* Phase 3: lags where y is right of x, i.e. lag in [n1-n2+1, n1).
+     * Overlap length is n1 - lag. */
+    maxright = (maxlag < n1) ? maxlag : n1;
+    tmplag = lag;
+    for (lag = tmplag;
+            lag < maxright && (!needs_pyapi || !PyErr_Occurred());
+            lag += lagstep) {
+        n = n1 - lag;
+        dot(ip1 + lag*is1, is1, ip2, is2, op, n, ret);
         op += os;
     }
 
@@ -1254,6 +1309,14 @@ done:
     NPY_END_THREADS_DESCR(PyArray_DESCR(ret));
     if (PyErr_Occurred()) {
         goto clean_ret;
+    }
+
+    /* If we inverted the range, reverse the output so it aligns with the
+     * caller's lag orientation. */
+    if (inverted) {
+        if (_pyarray_revert(ret) != 0) {
+            goto clean_ret;
+        }
     }
 
     return ret;
@@ -1310,19 +1373,80 @@ _pyarray_revert(PyArrayObject *ret)
     return 0;
 }
 
+/*
+ * Generate the lags corresponding to each mode.
+ * Produces lags aligned with the caller's original (n1, n2) order --
+ * callers can pass unswapped dimensions and use the result directly.
+ * minlag, maxlag, and lagstep are edited in-place.
+ */
+static void
+_lags_from_mode(int mode, npy_intp n1, npy_intp n2,
+                npy_intp *minlag, npy_intp *maxlag, npy_intp *lagstep) {
+    npy_intp m0, m1, s;
+    npy_intp tmp, i, i1;
+    int inverted = 0;
+
+    if (n1 < n2) {
+        tmp = n1;
+        n1 = n2;
+        n2 = tmp;
+        inverted = 1;
+    }
+
+    s = 1;
+    switch(mode) {
+    case 0:
+        /* mode = 'valid' */
+        m0 = 0;
+        m1 = n1 - n2 + 1;
+        break;
+    case 1:
+        /* mode = 'same' */
+        m0 = -(npy_intp)(n2/2);
+        m1 = n1 + m0;
+        break;
+    case 2:
+        /* mode = 'full' */
+        m0 = -n2 + 1;
+        m1 = n1;
+        break;
+    default:
+        PyErr_SetString(PyExc_ValueError, "mode must be 0, 1, or 2");
+        return;
+    }
+
+    /* If we swapped to get n1 >= n2, transform the lags back to the
+     * caller's original orientation. */
+    if (inverted) {
+        i = m0;
+        i1 = (npy_intp)(npy_ceil((m1 - m0)/(float)s))*s;
+        m0 = -(i1 + m0 - s);
+        m1 = -(i - s);
+    }
+
+    *minlag = m0;
+    *maxlag = m1;
+    *lagstep = s;
+}
+
 /*NUMPY_API
  * correlate(a1,a2,mode)
  *
- * This function computes the usual correlation (correlate(a1, a2) !=
- * correlate(a2, a1), and conjugate the second argument for complex inputs
+ * Computes the cross-correlation of a1 with a2 using a fixed output mode
+ * ('valid', 'same', or 'full').  For complex inputs, the second array is
+ * conjugated before the computation (i.e. correlation semantics).
+ *
+ * For the lag-range variant with conjugation control, use the
+ * correlatelags() Python callable.  For convolution (no conjugation),
+ * use PyArray_Correlate instead.
  */
 NPY_NO_EXPORT PyObject *
 PyArray_Correlate2(PyObject *op1, PyObject *op2, int mode)
 {
     PyArrayObject *ap1, *ap2, *ret = NULL;
     PyArray_Descr *typec = NULL;
-    int inverted;
-    int st;
+    npy_intp minlag, maxlag, lagstep;
+    npy_intp n1, n2;
 
     if (PyArray_DTypeFromObject(op1, NPY_MAXDIMS, &typec) < 0) {
         return NULL;
@@ -1362,20 +1486,16 @@ PyArray_Correlate2(PyObject *op1, PyObject *op2, int mode)
         ap2 = cap2;
     }
 
-    ret = _pyarray_correlate(ap1, ap2, typec, mode, &inverted);
-    if (ret == NULL) {
+    n1 = PyArray_DIMS(ap1)[0];
+    n2 = PyArray_DIMS(ap2)[0];
+    _lags_from_mode(mode, n1, n2, &minlag, &maxlag, &lagstep);
+    if (PyErr_Occurred()) {
         goto clean_ap2;
     }
-
-    /*
-     * If we inverted input orders, we need to reverse the output array (i.e.
-     * ret = ret[::-1])
-     */
-    if (inverted) {
-        st = _pyarray_revert(ret);
-        if (st) {
-            goto clean_ret;
-        }
+    ret = _pyarray_correlate(ap1, ap2, typec,
+                             minlag, maxlag, lagstep);
+    if (ret == NULL) {
+        goto clean_ap2;
     }
 
     Py_DECREF(ap1);
@@ -1383,26 +1503,29 @@ PyArray_Correlate2(PyObject *op1, PyObject *op2, int mode)
     Py_DECREF(typec);
     return (PyObject *)ret;
 
-clean_ret:
-    Py_DECREF(ret);
 clean_ap2:
     Py_DECREF(ap2);
 clean_ap1:
     Py_DECREF(ap1);
-
     Py_DECREF(typec);
     return NULL;
 }
 
+
 /*NUMPY_API
  * Numeric.correlate(a1,a2,mode)
+ *
+ * Legacy correlation function that does NOT conjugate the second array for
+ * complex inputs (convolution semantics).  Prefer PyArray_Correlate2 for
+ * standard correlation.
  */
 NPY_NO_EXPORT PyObject *
 PyArray_Correlate(PyObject *op1, PyObject *op2, int mode)
 {
     PyArrayObject *ap1, *ap2, *ret = NULL;
-    int unused;
     PyArray_Descr *typec = NULL;
+    npy_intp minlag, maxlag, lagstep;
+    npy_intp n1, n2;
 
     if (PyArray_DTypeFromObject(op1, NPY_MAXDIMS, &typec) < 0) {
         return NULL;
@@ -1432,7 +1555,14 @@ PyArray_Correlate(PyObject *op1, PyObject *op2, int mode)
         goto fail;
     }
 
-    ret = _pyarray_correlate(ap1, ap2, typec, mode, &unused);
+    n1 = PyArray_DIMS(ap1)[0];
+    n2 = PyArray_DIMS(ap2)[0];
+    _lags_from_mode(mode, n1, n2, &minlag, &maxlag, &lagstep);
+    if (PyErr_Occurred()) {
+        goto fail;
+    }
+    ret = _pyarray_correlate(ap1, ap2, typec,
+                             minlag, maxlag, lagstep);
     if (ret == NULL) {
         goto fail;
     }
@@ -3043,6 +3173,13 @@ array_correlate(PyObject *NPY_UNUSED(dummy),
             {"|mode", &PyArray_CorrelatemodeConverter, &mode}) < 0) {
         return NULL;
     }
+    if (mode == 3) {
+        PyErr_SetString(PyExc_ValueError,
+                        "correlate() accepts only modes 0, 1, and 2 "
+                        "(valid, same and full). "
+                        "Use correlatelags() for mode 3 (lags).");
+        return NULL;
+    }
     return PyArray_Correlate(a0, shape, mode);
 }
 
@@ -3061,6 +3198,105 @@ array_correlate2(PyObject *NPY_UNUSED(dummy),
         return NULL;
     }
     return PyArray_Correlate2(a0, shape, mode);
+}
+
+/*
+ * Implementation of multiarray.correlatelags(a, v, minlag, maxlag, lagstep,
+ *                                             conjugate=True)
+ *
+ * Computes the sliding inner product of a with v at lag range [minlag, maxlag)
+ * with step lagstep.  Accepts arrays in either order; internal swapping and
+ * output reversal are handled so the result is aligned with the caller's input
+ * order and lag direction.
+ *
+ * conjugate != 0 -- correlation semantics (default):
+ *                   out[k] = sum_n a[n+k] * conj(v[n])
+ * conjugate == 0 -- no conjugation (convolution semantics); the caller is
+ *                   responsible for reversing v before calling.
+ *
+ * To compute correlation or convolution using a named output mode ('valid',
+ * 'same', or 'full') rather than an explicit lag range, use
+ * PyArray_Correlate2 (with conjugation) or PyArray_Correlate (without).
+ * Internally those functions call _lags_from_mode to convert the mode to a
+ * (minlag, maxlag, lagstep) triple before passing it to _pyarray_correlate.
+ */
+static PyObject*
+array_correlatelags(PyObject *NPY_UNUSED(dummy),
+        PyObject *const *args, Py_ssize_t len_args, PyObject *kwnames)
+{
+    PyObject *op1, *op2;
+    npy_intp minlag = 0, maxlag = 0, lagstep = 0;
+    npy_bool conjugate = 1;
+    PyArrayObject *ap1, *ap2, *ret = NULL;
+    PyArray_Descr *typec = NULL;
+    NPY_PREPARE_ARGPARSER;
+
+    if (npy_parse_arguments("correlate_lags", args, len_args, kwnames,
+            {"a", NULL, &op1},
+            {"v", NULL, &op2},
+            {"minlag", &PyArray_IntpFromPyIntConverter, &minlag},
+            {"maxlag", &PyArray_IntpFromPyIntConverter, &maxlag},
+            {"lagstep", &PyArray_IntpFromPyIntConverter, &lagstep},
+            {"|conjugate", &PyArray_BoolConverter, &conjugate}) < 0) {
+        return NULL;
+    }
+    if (minlag == 0 && maxlag == 0 && lagstep == 0) {
+        /* if no lag parameters passed, use default: mode = 'valid' */
+        return PyArray_Correlate2(op1, op2, 0);
+    }
+
+    if (PyArray_DTypeFromObject(op1, NPY_MAXDIMS, &typec) < 0) {
+        return NULL;
+    }
+    if (PyArray_DTypeFromObject(op2, NPY_MAXDIMS, &typec) < 0) {
+        Py_XDECREF(typec);
+        return NULL;
+    }
+    if (typec == NULL) {
+        typec = PyArray_DescrFromType(NPY_DEFAULT_TYPE);
+    }
+    Py_SETREF(typec, NPY_DT_CALL_ensure_canonical(typec));
+
+    Py_INCREF(typec);
+    ap1 = (PyArrayObject *)PyArray_FromAny(op1, typec, 1, 1,
+                                           NPY_ARRAY_DEFAULT, NULL);
+    if (ap1 == NULL) {
+        Py_DECREF(typec);
+        return NULL;
+    }
+
+    Py_INCREF(typec);
+    ap2 = (PyArrayObject *)PyArray_FromAny(op2, typec, 1, 1,
+                                           NPY_ARRAY_DEFAULT, NULL);
+    if (ap2 == NULL) {
+        goto clean_ap1;
+    }
+
+    if (conjugate && PyArray_ISCOMPLEX(ap2)) {
+        PyArrayObject *cap2 = (PyArrayObject *)PyArray_Conjugate(ap2, NULL);
+        if (cap2 == NULL) {
+            goto clean_ap2;
+        }
+        Py_DECREF(ap2);
+        ap2 = cap2;
+    }
+
+    ret = _pyarray_correlate(ap1, ap2, typec, minlag, maxlag, lagstep);
+    if (ret == NULL) {
+        goto clean_ap2;
+    }
+
+    Py_DECREF(ap1);
+    Py_DECREF(ap2);
+    Py_DECREF(typec);
+    return (PyObject *)ret;
+
+clean_ap2:
+    Py_DECREF(ap2);
+clean_ap1:
+    Py_DECREF(ap1);
+    Py_DECREF(typec);
+    return NULL;
 }
 
 static PyObject *
@@ -4609,6 +4845,9 @@ static struct PyMethodDef array_module_methods[] = {
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"correlate2",
         (PyCFunction)array_correlate2,
+        METH_FASTCALL | METH_KEYWORDS, NULL},
+    {"correlatelags",
+        (PyCFunction)array_correlatelags,
         METH_FASTCALL | METH_KEYWORDS, NULL},
     {"frombuffer",
         (PyCFunction)array_frombuffer,

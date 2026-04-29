@@ -11,6 +11,7 @@ import numpy as np
 from numpy.exceptions import AxisError
 
 from . import multiarray, numerictypes, numerictypes as nt, overrides, shape_base, umath
+from .._globals import _NoValue
 from ._ufunc_config import errstate
 from .multiarray import (  # noqa: F401
     ALLOW_THREADS,
@@ -78,7 +79,7 @@ __all__ = [
     'argwhere', 'copyto', 'concatenate', 'lexsort', 'astype',
     'can_cast', 'promote_types', 'min_scalar_type',
     'result_type', 'isfortran', 'empty_like', 'zeros_like', 'ones_like',
-    'correlate', 'convolve', 'inner', 'dot', 'outer', 'vdot', 'roll',
+    'correlate', 'correlation_lags', 'convolve', 'inner', 'dot', 'outer', 'vdot', 'roll',
     'rollaxis', 'moveaxis', 'cross', 'tensordot', 'little_endian',
     'fromiter', 'array_equal', 'array_equiv', 'indices', 'fromfunction',
     'isclose', 'isscalar', 'binary_repr', 'base_repr', 'ones',
@@ -713,12 +714,195 @@ def flatnonzero(a):
     return np.nonzero(np.ravel(a))[0]
 
 
-def _correlate_dispatcher(a, v, mode=None):
+_CORR_MODE_MAP = {
+    'valid': 0,
+    'same': 1,
+    'full': 2,
+    'lags': 3,
+}
+
+
+def _mode_from_name(mode):
+    if isinstance(mode, int):
+        if mode in _CORR_MODE_MAP.values():
+            return mode
+    elif isinstance(mode, str):
+        if mode in _CORR_MODE_MAP:
+            return _CORR_MODE_MAP[mode]
+    else:
+        raise TypeError("correlate/convolve mode must be a string or int, "
+                        "one of 'valid', 'same', 'full', 'lags'")
+    raise ValueError("correlate/convolve mode must be "
+                     "one of 'valid', 'same', 'full', 'lags'")
+
+
+def _lags_from_maxlag(maxlag):
+    """Convert a maxlag int to a (minlag, maxlag_exclusive, step) tuple.
+
+    ``maxlag=M`` requests the symmetric inclusive range ``[-M, M]``,
+    matching MATLAB's ``xcorr(x, y, M)`` convention (2*M+1 lags total).
+    """
+    if not isinstance(maxlag, (int, nt.integer)):
+        raise TypeError("maxlag must be an integer")
+    m = int(maxlag)
+    if m < 0:
+        raise ValueError("maxlag must be non-negative")
+    return (-m, m + 1, 1)
+
+
+def _lags_from_lags(lag):
+    """Convert a lags specification to (minlag, maxlag_exclusive, lagstep).
+
+    Accepts a ``range``, ``slice`` (with explicit start/stop), or a 1-D
+    array_like containing an arithmetic progression of integers.
+    """
+    if isinstance(lag, range):
+        return (lag.start, lag.stop, lag.step)
+    if isinstance(lag, slice):
+        if lag.start is None or lag.stop is None:
+            raise ValueError("lags slice must have explicit start and stop")
+        step = 1 if lag.step is None else int(lag.step)
+        if step == 0:
+            raise ValueError("lagstep must not be zero")
+        return (int(lag.start), int(lag.stop), step)
+
+    arr = asanyarray(lag)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError("lags must be a 1-D non-empty sequence")
+    if not nt.issubdtype(arr.dtype, nt.integer):
+        raise TypeError("lags values must be integers")
+    if arr.size == 1:
+        return (int(arr[0]), int(arr[0]) + 1, 1)
+    step = int(arr[1] - arr[0])
+    if step == 0:
+        raise ValueError("lagstep must not be zero")
+    expected = arr[0] + step * arange(arr.size)
+    if not (arr == expected).all():
+        raise ValueError(
+            "lags array must be an arithmetic progression "
+            "(use a range or slice for non-arithmetic patterns)")
+    return (int(arr[0]), int(arr[-1]) + step, step)
+
+
+def _lags_from_mode(alen, vlen, mode):
+    """
+    Compute the lag range for a given mode.
+
+    Produces lags aligned with the caller's original (alen, vlen) order
+    (i.e. matches what ``np.correlate(a, v, mode)`` returns element-by-element).
+    """
+    inverted = False
+    if alen < vlen:
+        alen, vlen = vlen, alen
+        inverted = True
+
+    if mode == 0:
+        m0, m1 = 0, alen - vlen + 1
+    elif mode == 1:
+        half = vlen // 2
+        m0, m1 = -half, alen - half
+    elif mode == 2:
+        m0, m1 = -vlen + 1, alen
+    else:
+        raise ValueError("correlate/convolve mode must be "
+                         "one of 'valid', 'same', 'full'")
+
+    if inverted:
+        count = m1 - m0  # lagstep is always 1 for mode-based lags
+        m0, m1 = -(m0 + count - 1), -m0 + 1
+
+    return (m0, m1, 1)
+
+
+def _correlation_lags_dispatcher(a_len, v_len, mode=None, *, maxlag=None,
+                               lags=None):
+    return ()
+
+
+@array_function_dispatch(_correlation_lags_dispatcher)
+def correlation_lags(a_len, v_len, mode=_NoValue, *, maxlag=None,
+                   lags=None):
+    """
+    Return the lag indices for a `~numpy.correlate` call with the same
+    parameters.
+
+    Parameters
+    ----------
+    a_len : int
+        Length of the first input sequence (``len(a)`` in ``correlate(a, v, ...)``).
+    v_len : int
+        Length of the second input sequence (``len(v)`` in ``correlate(a, v, ...)``).
+    mode : {'valid', 'same', 'full'}, optional
+        The same mode that would be passed to `~numpy.correlate`.
+        If ``maxlag`` or ``lags`` is provided and ``mode`` is not specified,
+        ``mode`` defaults to 'lags'.
+    maxlag : int, optional
+        The same ``maxlag`` that would be passed to `~numpy.correlate`.
+        Mutually exclusive with ``lags``.
+    lags : range, slice, or 1-D array_like of int, optional
+        The same ``lags`` that would be passed to `~numpy.correlate`.
+        Mutually exclusive with ``maxlag``.
+
+    Returns
+    -------
+    lags : ndarray
+        Array of lag indices corresponding element-by-element to the output
+        of ``np.correlate(a, v, mode, maxlag=maxlag, lags=lags)``.
+
+    See Also
+    --------
+    correlate : Cross-correlation of two 1-D sequences.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> np.correlation_lags(5, 3, mode='full')
+    array([-2, -1,  0,  1,  2,  3,  4])
+    >>> np.correlation_lags(5, 3, mode='valid')
+    array([0, 1, 2])
+    >>> np.correlation_lags(5, 3, maxlag=2)
+    array([-2, -1,  0,  1,  2])
+
+    Pair the lag vector with a correlation result:
+
+    >>> a, v = [1, 2, 3, 4, 5], [0, 1, 0.5]
+    >>> r = np.correlate(a, v, mode='full')
+    >>> lag_vec = np.correlation_lags(len(a), len(v), mode='full')
+    >>> r[lag_vec == 0]
+    array([3.5])
+    """
+    if maxlag is not None and lags is not None:
+        raise TypeError("cannot specify both maxlag and lags")
+    lags_given = maxlag is not None or lags is not None
+
+    if mode is _NoValue:
+        mode = 'lags' if lags_given else 'valid'
+    mode = _mode_from_name(mode)
+
+    if mode in (0, 1, 2):
+        if lags_given:
+            raise ValueError(
+                "maxlag/lags cannot be used with mode "
+                "'valid', 'same', or 'full'")
+        lags_tuple = _lags_from_mode(a_len, v_len, mode)
+    elif mode == 3:
+        if not lags_given:
+            raise ValueError(
+                "maxlag or lags is required for mode='lags'")
+        if maxlag is not None:
+            lags_tuple = _lags_from_maxlag(maxlag)
+        else:
+            lags_tuple = _lags_from_lags(lags)
+
+    return arange(lags_tuple[0], lags_tuple[1], lags_tuple[2])
+
+
+def _correlate_dispatcher(a, v, mode=None, *, maxlag=None, lags=None):
     return (a, v)
 
 
 @array_function_dispatch(_correlate_dispatcher)
-def correlate(a, v, mode='valid'):
+def correlate(a, v, mode=_NoValue, *, maxlag=None, lags=None):
     r"""
     Cross-correlation of two 1-dimensional sequences.
 
@@ -734,9 +918,21 @@ def correlate(a, v, mode='valid'):
     ----------
     a, v : array_like
         Input sequences.
-    mode : {'valid', 'same', 'full'}, optional
+    mode : {'valid', 'same', 'full', 'lags'}, optional
         Refer to the `convolve` docstring.  Note that the default
         is 'valid', unlike `convolve`, which uses 'full'.
+        If ``maxlag`` or ``lags`` is provided and ``mode`` is not specified,
+        ``mode`` defaults to 'lags'.
+    maxlag : int, optional
+        Compute the cross-correlation at lags
+        ``-maxlag, -maxlag+1, ..., maxlag`` (a symmetric inclusive window
+        of ``2*maxlag+1`` lags around 0).
+        Mutually exclusive with ``lags``.
+    lags : range, slice, or 1-D array_like of int, optional
+        Explicit lag specification.  Accepts a Python ``range`` object, a
+        ``slice`` with explicit start and stop, or a 1-D array_like
+        containing an arithmetic progression of integer lag indices.
+        Mutually exclusive with ``maxlag``.
 
     Returns
     -------
@@ -745,6 +941,7 @@ def correlate(a, v, mode='valid'):
 
     See Also
     --------
+    correlation_lags : Return the lag indices corresponding to a `correlate` call.
     convolve : Discrete, linear convolution of two one-dimensional sequences.
     scipy.signal.correlate : uses FFT which has superior performance
         on large arrays.
@@ -769,13 +966,22 @@ def correlate(a, v, mode='valid'):
 
     Examples
     --------
-    >>> import numpy as np
     >>> np.correlate([1, 2, 3], [0, 1, 0.5])
     array([3.5])
-    >>> np.correlate([1, 2, 3], [0, 1, 0.5], "same")
-    array([2. ,  3.5,  3. ])
-    >>> np.correlate([1, 2, 3], [0, 1, 0.5], "full")
-    array([0.5,  2. ,  3.5,  3. ,  0. ])
+    >>> np.correlate([1, 2, 3], [0, 1, 0.5], mode="same")
+    array([ 2. ,  3.5,  3. ])
+    >>> np.correlate([1, 2, 3], [0, 1, 0.5], maxlag=1)
+    array([ 2. ,  3.5,  3. ])
+    >>> np.correlate([1, 2, 3], [0, 1, 0.5], lags=range(-1, 2, 2))
+    array([ 2.,  3.])
+
+    Pair the result with its lag indices using `correlation_lags`:
+
+    >>> a, v = [1, 2, 3], [0, 1, 0.5]
+    >>> r = np.correlate(a, v, mode="full")
+    >>> lag_vec = np.correlation_lags(len(a), len(v), mode="full")
+    >>> lag_vec
+    array([-2, -1,  0,  1,  2])
 
     Using complex sequences:
 
@@ -790,15 +996,39 @@ def correlate(a, v, mode='valid'):
     array([ 0.0+0.j ,  3.0+1.j ,  1.5+1.5j,  1.0+0.j ,  0.5+0.5j])
 
     """
-    return multiarray.correlate2(a, v, mode)
+    if maxlag is not None and lags is not None:
+        raise TypeError("cannot specify both maxlag and lags")
+    lags_given = maxlag is not None or lags is not None
+
+    # Resolve mode: if unset, infer from whether maxlag/lags was provided
+    if mode is _NoValue:
+        mode = 'lags' if lags_given else 'valid'
+    mode = _mode_from_name(mode)
+
+    if mode in (0, 1, 2):
+        if lags_given:
+            raise ValueError(
+                "maxlag/lags cannot be used with mode "
+                "'valid', 'same', or 'full'")
+        return multiarray.correlate2(a, v, mode)
+    elif mode == 3:
+        if not lags_given:
+            raise ValueError(
+                "maxlag or lags is required for mode='lags'")
+        if maxlag is not None:
+            lags_tuple = _lags_from_maxlag(maxlag)
+        else:
+            lags_tuple = _lags_from_lags(lags)
+        return multiarray.correlatelags(
+            a, v, lags_tuple[0], lags_tuple[1], lags_tuple[2])
 
 
-def _convolve_dispatcher(a, v, mode=None):
+def _convolve_dispatcher(a, v, mode=None, *, maxlag=None, lags=None):
     return (a, v)
 
 
 @array_function_dispatch(_convolve_dispatcher)
-def convolve(a, v, mode='full'):
+def convolve(a, v, mode=_NoValue, *, maxlag=None, lags=None):
     """
     Returns the discrete, linear convolution of two one-dimensional sequences.
 
@@ -816,23 +1046,42 @@ def convolve(a, v, mode='full'):
         First one-dimensional input array.
     v : (M,) array_like
         Second one-dimensional input array.
-    mode : {'full', 'valid', 'same'}, optional
+    mode : {'full', 'valid', 'same', 'lags'}, optional
         'full':
           By default, mode is 'full'.  This returns the convolution
           at each point of overlap, with an output shape of (N+M-1,). At
           the end-points of the convolution, the signals do not overlap
-          completely, and boundary effects may be seen.
+          completely, and boundary effects may be seen.  This corresponds
+          with a lag tuple of (-M+1, N, 1) for N>M or (-N+1, M, 1)
+          for M>N.
 
         'same':
-          Mode 'same' returns output of length ``max(M, N)``.  Boundary
-          effects are still visible.
+          Mode `same` returns output of length ``max(M, N)``.  Boundary
+          effects are still visible. This corresponds with a lag tuple of
+          (-M/2, N-M/2, 1) for N>M or (-M+N/2+1, N/2+1, 1) for M>N.
 
         'valid':
           Mode 'valid' returns output of length
           ``max(M, N) - min(M, N) + 1``.  The convolution product is only given
           for points where the signals overlap completely.  Values outside
-          the signal boundary have no effect.
+          the signal boundary have no effect. This corresponds with a lag tuple
+          of (0, N-M+1, 1) for N>M or (-M+N, 1, 1) for M>N.
 
+        'lags':
+          Mode 'lags' uses ``maxlag`` or ``lags`` to define the lags for
+          which to perform the convolution.
+          If ``maxlag`` or ``lags`` is provided and ``mode`` is not
+          specified, ``mode`` defaults to 'lags'.
+
+    maxlag : int, optional
+        Compute the convolution at lags ``-maxlag, -maxlag+1, ..., maxlag``
+        (a symmetric inclusive window of ``2*maxlag+1`` lags around 0).
+        Mutually exclusive with ``lags``.
+    lags : range, slice, or 1-D array_like of int, optional
+        Explicit lag specification.  Accepts a Python ``range`` object, a
+        ``slice`` with explicit start and stop, or a 1-D array_like containing
+        an arithmetic progression of integer lag indices.
+        Mutually exclusive with ``maxlag``.
     Returns
     -------
     out : ndarray
@@ -840,6 +1089,7 @@ def convolve(a, v, mode='full'):
 
     See Also
     --------
+    correlation_lags : Return the lag indices corresponding to a `correlate` call.
     scipy.signal.fftconvolve : Convolve two arrays using the Fast Fourier
                                Transform.
     scipy.linalg.toeplitz : Used to construct the convolution operator.
@@ -877,24 +1127,72 @@ def convolve(a, v, mode='full'):
     Contains boundary effects, where zeros are taken
     into account:
 
-    >>> np.convolve([1,2,3],[0,1,0.5], 'same')
+    >>> np.convolve([1,2,3],[0,1,0.5], mode='same')
     array([1. ,  2.5,  4. ])
 
-    The two arrays are of the same length, so there
-    is only one position where they completely overlap:
+    The two arrays are of the same length, so there is only one position
+    where they completely overlap, corresponding to a lag of 0:
 
-    >>> np.convolve([1,2,3],[0,1,0.5], 'valid')
-    array([2.5])
+    >>> np.convolve([1,2,3],[0,1,0.5], mode='valid')
+    array([ 2.5])
+
+    Find the convolution for lags ranging from -1 to 1
+    (lag 0 aligns the left sides of the arrays; negative lags shift the
+    second array left, positive lags shift it right):
+
+    >>> np.convolve([1,2,3],[0,1,0.5], maxlag=1)
+    array([ 1. ,  2.5,  4. ])
+
+    Find the convolution for lags ranging from -2 to 4 with steps of 2:
+
+    >>> np.convolve([1,2,3,4,5], [0,1,0.5], lags=range(-2, 6, 2))
+    array([ 0. ,  2.5,  5.5,  2.5])
+
+    Pair the result with lag indices using `correlation_lags`:
+
+    >>> a, v = [1, 2, 3], [0, 1, 0.5]
+    >>> r = np.convolve(a, v, mode='valid')
+    >>> lag_vec = np.correlation_lags(len(a), len(v), mode='valid')
+    >>> lag_vec
+    array([0])
 
     """
     a, v = array(a, copy=None, ndmin=1), array(v, copy=None, ndmin=1)
-    if len(a) == 0:
+    alen, vlen = len(a), len(v)
+    if alen == 0:
         raise ValueError('a cannot be empty')
-    if len(v) == 0:
+    if vlen == 0:
         raise ValueError('v cannot be empty')
-    if len(v) > len(a):
+
+    if vlen > alen:
         a, v = v, a
-    return multiarray.correlate(a, v[::-1], mode)
+
+    if maxlag is not None and lags is not None:
+        raise TypeError("cannot specify both maxlag and lags")
+    lags_given = maxlag is not None or lags is not None
+
+    # Resolve mode: if unset, infer from whether maxlag/lags was provided
+    if mode is _NoValue:
+        mode = 'lags' if lags_given else 'full'
+    mode = _mode_from_name(mode)
+
+    if mode in (0, 1, 2):
+        if lags_given:
+            raise ValueError(
+                "maxlag/lags cannot be used with mode "
+                "'valid', 'same', or 'full'")
+        return multiarray.correlate(a, v[::-1], mode)
+    elif mode == 3:
+        if not lags_given:
+            raise ValueError(
+                "maxlag or lags is required for mode='lags'")
+        if maxlag is not None:
+            lags_tuple = _lags_from_maxlag(maxlag)
+        else:
+            lags_tuple = _lags_from_lags(lags)
+        return multiarray.correlatelags(
+            a, v[::-1], lags_tuple[0], lags_tuple[1], lags_tuple[2],
+            conjugate=False)
 
 
 def _outer_dispatcher(a, b, out=None):
